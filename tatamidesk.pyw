@@ -21,10 +21,15 @@ import ctypes
 import math
 import struct
 import time
+import threading
+import tempfile
+import base64
+import urllib.request
+import urllib.error
 import psutil
 
 from PySide6.QtCore import (QFileSystemWatcher, Qt, QPoint, QPointF, QRect, QRectF, QTimer, QUrl, QMimeData,
-                            QFileInfo, QStandardPaths, QEvent)
+                            QFileInfo, QStandardPaths, QEvent, QObject, Signal)
 from PySide6.QtGui import (QBrush, QLinearGradient, QImage, QAbstractFileIconProvider, QGuiApplication, QPainter, QColor, QPainterPath, QDrag, QIcon, QPixmap, QFont,
                            QPen, QFontMetrics, QTextCursor)
 from PySide6.QtWidgets import (QListWidget, QListWidgetItem, QStackedWidget, QRadioButton, QButtonGroup,
@@ -37,7 +42,10 @@ IS_WIN = sys.platform == "win32"
 APP_NAME = "Tatami Desk"
 APP_ID = "TatamiDesk"          # dossier de donnees, registre, exe
 OLD_ID = "Mini" + "Fen" + "ces"      # nom de la version de developpement (migration)
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
+GITHUB_REPO = "nicolasnt3-a11y/TatamiDesk"
+GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000  # 6 heures
 _MUTEX = None
 MIME = "application/x-tatamidesk-item"
 
@@ -335,6 +343,107 @@ def display_name(path):
 
 def same_path(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+# --------------------------------------------------------------------------- mises a jour GitHub
+
+def parse_version(tag):
+    """Extrait un triplet (major, minor, patch) depuis 'v1.0.7' ou '1.0'."""
+    s = (tag or "").strip().lstrip("vV")
+    nums = []
+    for part in s.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if digits:
+            nums.append(int(digits))
+        else:
+            break
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def is_newer_version(remote_tag, local_version=APP_VERSION):
+    return parse_version(remote_tag) > parse_version(local_version)
+
+
+def pick_release_assets(release_data):
+    """Retourne (exe_asset, setup_asset) depuis la reponse JSON de l'API GitHub."""
+    exe_asset = None
+    setup_asset = None
+    for a in release_data.get("assets") or []:
+        name = (a.get("name") or "").lower()
+        url = a.get("browser_download_url")
+        if not url:
+            continue
+        if name == "tatamidesk.exe":
+            exe_asset = a
+        elif name.startswith("tatamidesk-setup") and name.endswith(".exe"):
+            setup_asset = a
+    return exe_asset, setup_asset
+
+
+def _dir_writable(folder):
+    try:
+        probe = os.path.join(folder, f".tatami_write_test_{os.getpid()}")
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_old_exe():
+    """Supprime l'ancien binaire .old laisse apres une mise a jour reussie."""
+    if not getattr(sys, "frozen", False):
+        return
+    old = os.path.abspath(sys.executable) + ".old"
+    if os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
+def _build_update_ps_encoded(pid, src_exe, dst_exe):
+    """Script PowerShell encode en UTF-16LE base64 : attend la fermeture, remplace l'exe avec rollback, relance."""
+    q = lambda s: s.replace("'", "''")
+    script = (
+        f"$pidToWait = {int(pid)}\n"
+        f"$src = '{q(src_exe)}'\n"
+        f"$dst = '{q(dst_exe)}'\n"
+        "$bak = \"$dst.old\"\n"
+        "for ($i = 0; $i -lt 60; $i++) {\n"
+        "    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
+        "    Start-Sleep -Milliseconds 250\n"
+        "}\n"
+        "Start-Sleep -Milliseconds 300\n"
+        "$ok = $false\n"
+        "for ($i = 0; $i -lt 20; $i++) {\n"
+        "    try {\n"
+        "        if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }\n"
+        "        if (Test-Path -LiteralPath $dst) { Move-Item -LiteralPath $dst -Destination $bak -Force }\n"
+        "        Move-Item -LiteralPath $src -Destination $dst -Force\n"
+        "        $ok = $true\n"
+        "        break\n"
+        "    } catch {\n"
+        "        Start-Sleep -Milliseconds 300\n"
+        "    }\n"
+        "}\n"
+        "if (-not $ok -and (Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $dst)) {\n"
+        "    Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "if (Test-Path -LiteralPath $dst) {\n"
+        "    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -LiteralPath $dst)\n"
+        "}\n"
+    )
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+class _UpdateBridge(QObject):
+    """Relais thread-safe entre les threads de verification/telechargement et l'UI Qt."""
+    check_done = Signal(object, object, bool)     # (release_info_or_none, error_or_none, manual)
+    download_done = Signal(object, object, object, bool)  # (release_info, path_or_none, error_or_none, is_setup)
 
 
 def screen_id(s):
@@ -2699,6 +2808,18 @@ class SettingsDialog(QDialog):
         row.addWidget(ob)
         row.addStretch(1)
         g2.addLayout(row)
+        g3 = self._group(lay, "Mises à jour")
+        self.c_autoupdate = self._check(
+            g3, "Mettre à jour automatiquement dès qu'une nouvelle release GitHub est disponible",
+            self.app.set_auto_update)
+        hint_u = QLabel("Ton profil, tes zones, tes Post-it et ta configuration sont toujours conservés "
+                        "(une sauvegarde automatique est créée avant chaque mise à jour).")
+        hint_u.setObjectName("hint")
+        hint_u.setWordWrap(True)
+        g3.addWidget(hint_u)
+        ub = QPushButton("Vérifier les mises à jour maintenant")
+        ub.clicked.connect(lambda: self.app.check_for_updates(manual=True))
+        g3.addWidget(ub)
         lay.addStretch(1)
         return w
 
@@ -2863,6 +2984,10 @@ class SettingsDialog(QDialog):
 
     def page_about(self):
         w, lay = self._page(APP_NAME, f"Version {APP_VERSION}")
+        gu = self._group(lay, "Mises à jour")
+        ub = QPushButton("Vérifier les mises à jour sur GitHub")
+        ub.clicked.connect(lambda: self.app.check_for_updates(manual=True))
+        gu.addWidget(ub)
         g = self._group(lay, "Données")
         lab = QLabel(f"Configuration et éléments rangés :\n{DATA_DIR}")
         lab.setWordWrap(True)
@@ -2958,6 +3083,7 @@ class SettingsDialog(QDialog):
         self.c_start.setChecked(get_startup())
         self.c_move.setChecked(a.move_files)
         self.c_lock.setChecked(a.locked)
+        self.c_autoupdate.setChecked(a.auto_update)
         ThemeDialog._select(self.theme_combo, a.theme_key)
         ThemeDialog._select(self.size_combo, a.size_key)
         self.c_blur.setChecked(a.blur)
@@ -2993,11 +3119,21 @@ class TatamiApp:
         self.drag_tile = None
         self.merge_target = None
         migrate_old_install()
+        _cleanup_old_exe()
         os.makedirs(STORE_DIR, exist_ok=True)
         cfg = self.load()
         self.locked = cfg.get("locked", False)
         self.move_files = cfg.get("move_files", True)
         self.blur = cfg.get("blur", True)
+        self.auto_update = cfg.get("auto_update", True)
+        self.last_auto_update_tag = cfg.get("last_auto_update_tag")
+        self._update_busy = False
+        self._update_bridge = _UpdateBridge()
+        self._update_bridge.check_done.connect(self._on_update_checked)
+        self._update_bridge.download_done.connect(self._on_update_downloaded)
+        self.update_timer = QTimer()
+        self.update_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
+        self.update_timer.timeout.connect(lambda: self.auto_update and self.check_for_updates(manual=False))
         self.theme_key = cfg.get("theme", "sombre") if cfg.get("theme") in THEMES else "sombre"
         self.theme_over = cfg.get("theme_overrides", {}) or {}
         self.theme = self.merged_theme(self.theme_key)
@@ -3056,6 +3192,9 @@ class TatamiApp:
             self.new_zone(edit=False, name="Raccourcis")
         if self.auto_sort:
             self.start_watch()
+        if self.auto_update:
+            self.update_timer.start()
+            QTimer.singleShot(10000, lambda: self.auto_update and self.check_for_updates(manual=False))
 
     @staticmethod
     def migrate(d):
@@ -3107,6 +3246,7 @@ class TatamiApp:
         cfg = {"locked": self.locked, "move_files": self.move_files, "blur": self.blur, "theme": self.theme_key, "theme_overrides": self.theme_over, "quick_hide": self.qh_mode, "snap_on": self.snap_on,
                "snap_dist": SNAP_DIST, "zone_gap": ZONE_GAP, "rules": self.rules,
                "default_dest": self.default_dest, "auto_sort": self.auto_sort,
+               "auto_update": self.auto_update, "last_auto_update_tag": self.last_auto_update_tag,
                "tile_size": self.size_key, "zones": [f.data for f in self.zones.values()]}
         tmp = CONFIG + ".tmp"
         try:
@@ -3874,6 +4014,9 @@ class TatamiApp:
         self.auto_sort = bool(on)
         if self.auto_sort:
             self.start_watch()
+        if self.auto_update:
+            self.update_timer.start()
+            QTimer.singleShot(10000, lambda: self.auto_update and self.check_for_updates(manual=False))
         else:
             self.stop_watch()
         self.save_soon()
@@ -3900,6 +4043,204 @@ class TatamiApp:
         except Exception as ex:
             QMessageBox.warning(None, APP_NAME, f"Impossible de modifier le démarrage automatique :\n{ex}")
 
+    # -- mises a jour automatiques GitHub
+    def set_auto_update(self, on):
+        self.auto_update = bool(on)
+        if self.auto_update:
+            self.update_timer.start()
+        else:
+            self.update_timer.stop()
+        self.save_soon()
+
+    def check_for_updates(self, manual=False):
+        if self._update_busy:
+            if manual:
+                QMessageBox.information(None, APP_NAME, "Une vérification ou mise à jour est déjà en cours.")
+            return
+        self._update_busy = True
+
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    GITHUB_API_LATEST,
+                    headers={"User-Agent": f"TatamiDesk/{APP_VERSION}", "Accept": "application/vnd.github+json"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("draft") or data.get("prerelease"):
+                    self._update_bridge.check_done.emit(None, None, manual)
+                    return
+                tag = (data.get("tag_name") or "").strip()
+                if tag and is_newer_version(tag, APP_VERSION):
+                    exe_a, setup_a = pick_release_assets(data)
+                    info = {
+                        "tag": tag,
+                        "url": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest",
+                        "exe": exe_a,
+                        "setup": setup_a,
+                    }
+                    self._update_bridge.check_done.emit(info, None, manual)
+                else:
+                    self._update_bridge.check_done.emit(None, None, manual)
+            except Exception as ex:
+                self._update_bridge.check_done.emit(None, str(ex), manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_checked(self, info, err, manual):
+        if err:
+            self._update_busy = False
+            if manual:
+                QMessageBox.warning(None, APP_NAME, f"Impossible de vérifier les mises à jour :\n{err}")
+            return
+        if not info:
+            self._update_busy = False
+            if manual:
+                QMessageBox.information(None, APP_NAME, f"Tatami Desk est déjà à jour (version {APP_VERSION}).")
+            return
+
+        tag = info["tag"]
+        frozen = getattr(sys, "frozen", False) and IS_WIN
+        exe_asset = info.get("exe")
+        setup_asset = info.get("setup")
+
+        if not manual:
+            # Protection anti-boucle si le binaire telecharge avait un numero de version identique
+            if self.last_auto_update_tag == tag:
+                self._update_busy = False
+                return
+            if frozen and exe_asset and _dir_writable(os.path.dirname(os.path.abspath(sys.executable))):
+                self.notify(f"Mise à jour {tag} détectée — téléchargement en arrière-plan…")
+                self._start_update_download(info, exe_asset, is_setup=False)
+                return
+            self._update_busy = False
+            self.notify(f"Nouvelle version {tag} disponible sur GitHub (clic droit › Vérifier les mises à jour).")
+            return
+
+        # Verification manuelle
+        if frozen and (exe_asset or setup_asset):
+            r = QMessageBox.question(
+                None,
+                APP_NAME,
+                f"Une nouvelle version de Tatami Desk ({tag}) est disponible !\n\n"
+                "Voulez-vous la télécharger et l'installer maintenant ?\n"
+                "Ton profil, tes zones, tes Post-it et ta configuration seront conservés.",
+            )
+            if r != QMessageBox.Yes:
+                self._update_busy = False
+                return
+            can_swap = bool(exe_asset and _dir_writable(os.path.dirname(os.path.abspath(sys.executable))))
+            if can_swap:
+                self.notify(f"Téléchargement de Tatami Desk {tag}…")
+                self._start_update_download(info, exe_asset, is_setup=False)
+            elif setup_asset:
+                self.notify(f"Téléchargement de l'installeur Tatami Desk {tag}…")
+                self._start_update_download(info, setup_asset, is_setup=True)
+            else:
+                self._update_busy = False
+                self.launch(info["url"])
+            return
+
+        self._update_busy = False
+        r = QMessageBox.question(
+            None,
+            APP_NAME,
+            f"Une nouvelle version de Tatami Desk ({tag}) est disponible sur GitHub.\n"
+            "Ouvrir la page de téléchargement ?",
+        )
+        if r == QMessageBox.Yes:
+            self.launch(info["url"])
+
+    def _start_update_download(self, info, asset, is_setup=False):
+        url = asset["browser_download_url"]
+        expected_size = int(asset.get("size") or 0)
+        tag = info["tag"]
+        safe_tag = "".join(c for c in tag if c.isalnum() or c in ".-_") or "latest"
+        fname = f"TatamiDesk-Setup-{safe_tag}.exe" if is_setup else f"TatamiDesk-update-{safe_tag}.exe"
+        dest = os.path.join(tempfile.gettempdir(), fname)
+
+        def _dl():
+            part = dest + ".part"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"TatamiDesk/{APP_VERSION}"})
+                total = 0
+                header = b""
+                with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        if len(header) < 2:
+                            header += chunk[:2 - len(header)]
+                        out.write(chunk)
+                        total += len(chunk)
+                if header != b"MZ" or total < 1024 * 1024:
+                    raise ValueError("Fichier téléchargé invalide.")
+                if expected_size and total != expected_size:
+                    raise ValueError(f"Taille inattendue ({total} / {expected_size} octets).")
+                os.replace(part, dest)
+                self._update_bridge.download_done.emit(info, dest, None, is_setup)
+            except Exception as ex:
+                try:
+                    if os.path.exists(part):
+                        os.remove(part)
+                except OSError:
+                    pass
+                self._update_bridge.download_done.emit(info, None, str(ex), is_setup)
+
+        threading.Thread(target=_dl, daemon=True).start()
+
+    def _on_update_downloaded(self, info, path, err, is_setup):
+        self._update_busy = False
+        if err or not path or not os.path.exists(path):
+            if err:
+                self.notify(f"Échec du téléchargement de la mise à jour : {err}")
+            return
+
+        tag = info["tag"]
+        # Sauvegarde de securite de la configuration utilisateur avant toute operation
+        self.last_auto_update_tag = tag
+        self.save()
+        try:
+            bdir = os.path.join(DATA_DIR, "backups")
+            os.makedirs(bdir, exist_ok=True)
+            if os.path.exists(CONFIG):
+                shutil.copy2(CONFIG, os.path.join(bdir, f"avant-mise-a-jour-v{APP_VERSION}.json"))
+        except Exception:
+            pass
+
+        self.notify(f"Installation de Tatami Desk {tag} et redémarrage…")
+        self.no_save = True
+        self.save_timer.stop()
+        self.update_timer.stop()
+        self.dbl.stop()
+        if IS_WIN:
+            set_desktop_icons_visible(True)
+            if _MUTEX:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(_MUTEX)
+                except Exception:
+                    pass
+
+        try:
+            if is_setup:
+                subprocess.Popen([path, "/CLOSEAPPLICATIONS"])
+            else:
+                dst = os.path.abspath(sys.executable)
+                enc = _build_update_ps_encoded(os.getpid(), path, dst)
+                subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                     "-EncodedCommand", enc],
+                    creationflags=0x08000000,
+                )
+        except Exception as ex:
+            self.no_save = False
+            QMessageBox.warning(None, APP_NAME, f"Impossible de lancer la mise à jour :\n{ex}")
+            return
+
+        self.tray.hide()
+        self.qapp.quit()
+
     def make_tray(self):
         self.tray = QSystemTrayIcon(make_app_icon())
         self.tray.setToolTip(f"{APP_NAME} (clic : afficher / masquer)")
@@ -3925,6 +4266,7 @@ class TatamiApp:
         tm.addSeparator()
         tm.addAction("Personnaliser le thème…", self.open_theme_dialog)
         m.addSeparator()
+        m.addAction("Vérifier les mises à jour…", lambda: self.check_for_updates(manual=True))
         m.addAction("Quitter", self.quit)
         self.tray_menu = m
         self.tray.setContextMenu(m)
@@ -3941,6 +4283,7 @@ class TatamiApp:
 
     def quit(self):
         self.dbl.stop()
+        self.update_timer.stop()
         if IS_WIN:
             set_desktop_icons_visible(True)
         self.save()

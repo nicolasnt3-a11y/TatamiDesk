@@ -8,7 +8,7 @@
 
 Tatami Desk range les raccourcis, fichiers et dossiers du bureau Windows dans des **zones à onglets**, posées sur le fond d'écran. Comme les tatamis découpent une pièce en rectangles bien ordonnés, l'application découpe le bureau en zones claires : un onglet par outil, par projet ou par thème.
 
-L'application est légère : elle ne fait aucun calcul quand on ne la touche pas, n'envoie rien sur Internet et garde toutes ses données en local.
+L'application est légère : elle ne fait aucun calcul quand on ne la touche pas et garde toutes ses données personnelles en local (seule la vérification optionnelle des mises à jour interroge GitHub Releases).
 
 ![Thèmes](assets/screenshot_themes.png)
 
@@ -94,7 +94,7 @@ python tatamidesk.pyw
 
 ## Mise à jour
 
-La configuration (`%APPDATA%\TatamiDesk`) est séparée du programme. Pour mettre à jour : quitter Tatami Desk (clic droit sur l'icône près de l'horloge), lancer le nouvel `TatamiDesk.exe`, puis **Paramètres > Général > Installer**.
+Tatami Desk vérifie automatiquement la disponibilité d'une nouvelle release sur GitHub (option activable/désactivable dans **Paramètres > Général > Mises à jour**, et vérification manuelle via **Vérifier les mises à jour**). La mise à jour remplace uniquement le programme et conserve intégralement ton profil, tes zones, tes Post-it et ta configuration (`%APPDATA%\TatamiDesk`), avec une sauvegarde automatique préalable.
 
 ---
 

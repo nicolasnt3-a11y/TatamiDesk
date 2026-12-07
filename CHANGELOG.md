@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.7 (2026-12-07)
+
+- **Mise à jour automatique via GitHub Releases** :
+  - Vérification silencieuse en arrière-plan (au démarrage puis toutes les 6 h) de la dernière release publiée sur GitHub.
+  - Téléchargement vérifié (taille + en-tête exécutable), remplacement atomique de `TatamiDesk.exe` (avec rollback automatique en cas d'erreur) et redémarrage transparent — fonctionne aussi bien avec l'installation Inno Setup qu'avec la version portable.
+  - **Préservation totale du profil utilisateur** : `%APPDATA%\TatamiDesk` (`config.json`, zones, Post-it, thèmes, règles, fichiers rangés) n'est jamais effacé, et une copie de sécurité `avant-mise-a-jour-v*.json` est enregistrée avant chaque mise à jour.
+  - Activation/désactivation dans **Paramètres > Général > Mises à jour** et bouton manuel **Vérifier les mises à jour** dans les Paramètres et le menu de l'icône près de l'horloge.
+
 ## v1.0.6 (2026-12-07)
 
 - Ajout des **cases Post-it** intégrées (« Nouvelle zone Post-it » et « Nouvel onglet Post-it ») :
