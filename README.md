@@ -22,6 +22,8 @@ L'application est légère : elle ne fait aucun calcul quand on ne la touche pas
 - Fusion : amener une zone par sa barre sur la barre d'une autre transforme ses onglets en onglets de l'autre. « Détacher en nouvelle zone » fait l'inverse.
 - Repli d'une zone sur sa barre (double-clic), tri par nom, couleur d'accent par zone.
 - Éléments Windows : Corbeille (avec sa vraie icône vide ou pleine et « Vider la corbeille »), Ce PC, Réseau, Documents, Téléchargements, Panneau de configuration, Paramètres.
+- **Cases Post-it** : « Nouvelle zone Post-it » ou « Nouvel onglet Post-it » pour noter et effacer rapidement des pense-bêtes sur le bureau (sauvegarde automatique, bouton Effacer annulable avec `Ctrl+Z`, cases à cocher cliquables `Ctrl+L`, choix de couleur papier ou thème Tatami, taille de texte `Ctrl+Molette`).
+- **Zone Performances** : suivi natif CPU, RAM, Disque et Réseau.
 
 **Bureau**
 - Double-clic sur un endroit vide du bureau : masque les icônes et/ou les zones, re-double-clic pour tout réafficher. Les icônes ne sont cachées que temporairement.

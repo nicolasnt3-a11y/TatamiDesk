@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.6 (2026-12-07)
+
+- Ajout des **cases Post-it** intégrées (« Nouvelle zone Post-it » et « Nouvel onglet Post-it ») :
+  - Prise de notes rapide directement sur le bureau avec sauvegarde automatique dans `config.json`.
+  - Bouton **Effacer** en un clic (annulable avec `Ctrl+Z` ou `Ctrl+Shift+Retour`).
+  - Cases à cocher cliquables (`☐` / `☑`, raccourci `Ctrl+L` et continuation automatique avec Entrée).
+  - Couleur de fond personnalisable (Jaune Post-it, Rose, Bleu, Vert, Pêche, Violet, ou transparent suivant le thème Tatami) et taille de texte ajustable (`A-` / `A+` ou `Ctrl+Molette`).
+- Les onglets Post-it et Performances sont protégés contre le glisser-déposer de fichiers et exclus des destinations de rangement automatique.
+
+## v1.0.2 – v1.0.5 (2026-11-19)
+
+- Ajout de la zone native **Performances** (CPU, RAM, Disque, Réseau) et correctifs d'affichage/arrêt.
+- Numéro de version inclus dans le nom de l'installeur `TatamiDesk-Setup-{version}.exe`.
+
 ## v1.0.1 (2026-11-19)
 
 - Ajout de l'installeur Windows `TatamiDesk-Setup.exe` (Inno Setup) généré automatiquement dans les releases GitHub.

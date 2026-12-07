@@ -26,10 +26,10 @@ import psutil
 from PySide6.QtCore import (QFileSystemWatcher, Qt, QPoint, QPointF, QRect, QRectF, QTimer, QUrl, QMimeData,
                             QFileInfo, QStandardPaths, QEvent)
 from PySide6.QtGui import (QBrush, QLinearGradient, QImage, QAbstractFileIconProvider, QGuiApplication, QPainter, QColor, QPainterPath, QDrag, QIcon, QPixmap, QFont,
-                           QPen, QFontMetrics)
+                           QPen, QFontMetrics, QTextCursor)
 from PySide6.QtWidgets import (QListWidget, QListWidgetItem, QStackedWidget, QRadioButton, QButtonGroup,
                                QGroupBox, QDialog, QFormLayout, QSlider, QCheckBox, QComboBox, QFontComboBox,
-                               QPushButton, QColorDialog, QLabel, QHBoxLayout,
+                               QPushButton, QColorDialog, QLabel, QHBoxLayout, QPlainTextEdit,
                                QApplication, QWidget, QVBoxLayout, QLineEdit, QScrollArea,
                                QFileIconProvider, QMenu, QSystemTrayIcon, QMessageBox, QFrame)
 
@@ -37,7 +37,7 @@ IS_WIN = sys.platform == "win32"
 APP_NAME = "Tatami Desk"
 APP_ID = "TatamiDesk"          # dossier de donnees, registre, exe
 OLD_ID = "Mini" + "Fen" + "ces"      # nom de la version de developpement (migration)
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.6"
 _MUTEX = None
 MIME = "application/x-tatamidesk-item"
 
@@ -1421,6 +1421,333 @@ class PerfWidget(QWidget):
         p.drawText(QRect(pad + 60, y, bar_w - 60, 18), Qt.AlignRight | Qt.AlignVCenter, net_str)
 
 
+# Fonds papier optionnels pour les cases Post-it (None = suit le theme Tatami)
+POSTIT_PAPERS = [
+    ("yellow", "Jaune Post-it", (255, 245, 173, 224), (42, 37, 22), (125, 112, 56), "#F5DC66"),
+    ("pink", "Rose", (255, 214, 232, 224), (51, 27, 38), (140, 82, 109), "#F8BBD6"),
+    ("blue", "Bleu", (214, 238, 255, 224), (24, 41, 58), (75, 111, 143), "#B3DEFF"),
+    ("green", "Vert", (218, 247, 195, 224), (28, 46, 22), (79, 120, 62), "#BCE897"),
+    ("peach", "Pêche", (255, 229, 204, 224), (54, 34, 20), (143, 94, 57), "#FFCEA3"),
+    ("purple", "Violet", (236, 218, 255, 224), (43, 28, 59), (109, 79, 142), "#DABAFD"),
+    (None, "Thème Tatami", None, None, None, "#94A3B8"),
+]
+POSTIT_PAPER_MAP = {k: (label, bg, fg, muted, dot) for k, label, bg, fg, muted, dot in POSTIT_PAPERS}
+
+
+class _PostItEdit(QPlainTextEdit):
+    """Editeur texte du Post-it : cases a cocher cliquables, zoom et raccourcis."""
+
+    def __init__(self, postit):
+        super().__init__(postit)
+        self.postit = postit
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setPlaceholderText("Écrire une note…")
+        self.viewport().setCursor(Qt.IBeamCursor)
+        self.viewport().setAutoFillBackground(False)
+
+    def mousePressEvent(self, e):
+        self.postit.zone.activateWindow()
+        if e.button() == Qt.LeftButton:
+            pos = e.position().toPoint()
+            cur = self.cursorForPosition(pos)
+            doc = self.document()
+            p = cur.position()
+            for cand in (p, p - 1):
+                if 0 <= cand < doc.characterCount() - 1:
+                    ch = doc.characterAt(cand)
+                    if ch in ("☐", "☑"):
+                        c = QTextCursor(doc)
+                        c.setPosition(cand)
+                        c.setPosition(cand + 1, QTextCursor.KeepAnchor)
+                        if self.cursorRect(c).adjusted(-4, -2, 8, 2).contains(pos):
+                            c.beginEditBlock()
+                            c.insertText("☑" if ch == "☐" else "☐")
+                            c.endEditBlock()
+                            e.accept()
+                            return
+        super().mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        mods = e.modifiers()
+        if mods == Qt.ControlModifier and e.key() == Qt.Key_L:
+            self.postit.toggle_checkbox()
+            return
+        if mods == (Qt.ControlModifier | Qt.ShiftModifier) and e.key() == Qt.Key_Backspace:
+            self.postit.clear_text()
+            return
+        if (mods & Qt.ControlModifier) and e.key() in (Qt.Key_Plus, Qt.Key_Equal):
+            self.postit.change_font_size(1)
+            return
+        if (mods & Qt.ControlModifier) and e.key() == Qt.Key_Minus:
+            self.postit.change_font_size(-1)
+            return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and not (mods & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier)):
+            cur = self.textCursor()
+            line = cur.block().text()
+            if line in ("☐ ", "☑ ", "☐", "☑"):
+                cur.beginEditBlock()
+                cur.movePosition(QTextCursor.StartOfBlock)
+                cur.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                cur.removeSelectedText()
+                cur.endEditBlock()
+                return
+            if line.startswith("☐ ") or line.startswith("☑ "):
+                cur.beginEditBlock()
+                cur.insertText("\n☐ ")
+                cur.endEditBlock()
+                return
+        super().keyPressEvent(e)
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier:
+            self.postit.change_font_size(1 if e.angleDelta().y() > 0 else -1)
+            e.accept()
+            return
+        super().wheelEvent(e)
+
+    def contextMenuEvent(self, e):
+        self.postit.show_editor_menu(e.globalPos())
+
+
+class PostItWidget(QWidget):
+    """Case Post-it integree : prise de notes rapide, cases a cocher et effacement en un clic."""
+
+    def __init__(self, zone):
+        super().__init__(zone)
+        self.zone = zone
+        self._tab = None
+        self._loading = False
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setCursor(Qt.ArrowCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(2)
+
+        self.editor = _PostItEdit(self)
+        self.editor.textChanged.connect(self._on_text_changed)
+        lay.addWidget(self.editor, 1)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(4, 0, 4, 2)
+        bar.setSpacing(4)
+
+        self.btn_check = self._mk_btn("☐", "Case à cocher (Ctrl+L)", self.toggle_checkbox)
+        self.btn_down = self._mk_btn("A-", "Réduire le texte (Ctrl -)", lambda: self.change_font_size(-1))
+        self.btn_up = self._mk_btn("A+", "Agrandir le texte (Ctrl +)", lambda: self.change_font_size(1))
+        self.btn_paper = self._mk_btn("●", "Couleur du Post-it", self._pick_paper_menu)
+        self.btn_clear = self._mk_btn("⌫ Effacer", "Tout effacer (Ctrl+Z pour annuler)", self.clear_text)
+
+        bar.addWidget(self.btn_check)
+        bar.addWidget(self.btn_down)
+        bar.addWidget(self.btn_up)
+        bar.addWidget(self.btn_paper)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_clear)
+        lay.addLayout(bar)
+
+    def _mk_btn(self, text, tip, slot):
+        b = QPushButton(text, self)
+        b.setFlat(True)
+        b.setFocusPolicy(Qt.NoFocus)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolTip(tip)
+        b.clicked.connect(slot)
+        return b
+
+    def load_tab(self, tab):
+        same = (tab is self._tab)
+        self._tab = tab
+        if not same:
+            self._loading = True
+            self.editor.setPlainText(tab.get("text", ""))
+            self._loading = False
+        self.apply_style()
+
+    def focus_editor(self):
+        self.zone.activateWindow()
+        self.editor.setFocus()
+        c = self.editor.textCursor()
+        c.movePosition(QTextCursor.End)
+        self.editor.setTextCursor(c)
+
+    def _on_text_changed(self):
+        if self._loading or self._tab is None:
+            return
+        self._tab["text"] = self.editor.toPlainText()
+        self.zone.app.save_soon()
+
+    def clear_text(self):
+        """Efface tout le contenu en preservant l'annulation Ctrl+Z."""
+        if not self.editor.toPlainText():
+            return
+        cur = self.editor.textCursor()
+        cur.beginEditBlock()
+        cur.select(QTextCursor.Document)
+        cur.removeSelectedText()
+        cur.endEditBlock()
+        self.editor.setFocus()
+
+    def toggle_checkbox(self):
+        cur = self.editor.textCursor()
+        line = cur.block().text()
+        cur.beginEditBlock()
+        cur.movePosition(QTextCursor.StartOfBlock)
+        if line.startswith("☐ "):
+            cur.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+            cur.insertText("☑ ")
+        elif line.startswith("☑ "):
+            cur.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+            cur.insertText("☐ ")
+        else:
+            cur.insertText("☐ ")
+        cur.endEditBlock()
+        self.editor.setFocus()
+
+    def change_font_size(self, delta):
+        if self._tab is None:
+            return
+        cur = int(self._tab.get("font_size", 10))
+        nxt = max(8, min(24, cur + delta))
+        if nxt != cur:
+            self._tab["font_size"] = nxt
+            self.apply_style()
+            self.zone.app.save_soon()
+
+    def set_paper(self, key):
+        if self._tab is None:
+            return
+        self._tab["paper"] = key
+        self.apply_style()
+        self.zone.app.save_soon()
+
+    def _pick_paper_menu(self):
+        m = self.zone.app.menu(self)
+        cur = self._tab.get("paper") if self._tab else None
+        for key, label, _bg, _fg, _muted, dot in POSTIT_PAPERS:
+            act = m.addAction(color_icon(dot), label, lambda k=key: self.set_paper(k))
+            act.setCheckable(True)
+            act.setChecked(cur == key)
+        m.exec(self.btn_paper.mapToGlobal(QPoint(0, self.btn_paper.height())))
+
+    def show_editor_menu(self, gp):
+        m = self.zone.app.menu(self)
+        ed = self.editor
+        doc = ed.document()
+        has_sel = ed.textCursor().hasSelection()
+        has_txt = bool(ed.toPlainText())
+
+        a_cut = m.addAction("Couper", ed.cut)
+        a_cut.setEnabled(has_sel)
+        a_copy = m.addAction("Copier", ed.copy)
+        a_copy.setEnabled(has_sel)
+        m.addAction("Coller", ed.paste)
+        a_all = m.addAction("Tout sélectionner", ed.selectAll)
+        a_all.setEnabled(has_txt)
+        m.addSeparator()
+        a_undo = m.addAction("Annuler (Ctrl+Z)", ed.undo)
+        a_undo.setEnabled(doc.isUndoAvailable())
+        a_redo = m.addAction("Rétablir (Ctrl+Y)", ed.redo)
+        a_redo.setEnabled(doc.isRedoAvailable())
+        m.addSeparator()
+        m.addAction("Case à cocher (Ctrl+L)", self.toggle_checkbox)
+        a_clr = m.addAction("Tout effacer", self.clear_text)
+        a_clr.setEnabled(has_txt)
+
+        pm = m.addMenu("Fond du Post-it")
+        pm.setStyleSheet(MENU_CSS)
+        cur = self._tab.get("paper") if self._tab else None
+        for key, label, _bg, _fg, _muted, dot in POSTIT_PAPERS:
+            act = pm.addAction(color_icon(dot), label, lambda k=key: self.set_paper(k))
+            act.setCheckable(True)
+            act.setChecked(cur == key)
+
+        fm = m.addMenu("Taille du texte")
+        fm.setStyleSheet(MENU_CSS)
+        fm.addAction("Agrandir (Ctrl +)", lambda: self.change_font_size(1))
+        fm.addAction("Réduire (Ctrl -)", lambda: self.change_font_size(-1))
+        fm.addAction("Taille par défaut", lambda: self._reset_font_size())
+
+        m.addSeparator()
+        m.addAction("Options de la zone…", lambda: self.zone.show_menu(gp, None))
+        m.exec(gp)
+
+    def _reset_font_size(self):
+        if self._tab is None:
+            return
+        self._tab["font_size"] = 10
+        self.apply_style()
+        self.zone.app.save_soon()
+
+    def apply_style(self):
+        T = self.zone.app.theme
+        paper_key = self._tab.get("paper") if self._tab else None
+        paper = POSTIT_PAPER_MAP.get(paper_key)
+        font_family = T.get("font") or "Segoe UI"
+        font_size = int(self._tab.get("font_size", 10)) if self._tab else 10
+        self.editor.setFont(QFont(font_family, font_size))
+
+        if paper and paper[1] is not None:
+            _lbl, _bg, fg, muted, dot = paper
+            fg_css = f"rgb({fg[0]},{fg[1]},{fg[2]})"
+            ph_css = f"rgba({fg[0]},{fg[1]},{fg[2]},125)"
+            btn_css = f"rgba({muted[0]},{muted[1]},{muted[2]},220)"
+            hov_css = f"rgba({fg[0]},{fg[1]},{fg[2]},26)"
+            sb_css = f"rgba({fg[0]},{fg[1]},{fg[2]},65)"
+            sb_hov = f"rgba({fg[0]},{fg[1]},{fg[2]},115)"
+            sel_bg = f"rgba({fg[0]},{fg[1]},{fg[2]},45)"
+            dot_css = dot
+        else:
+            tc = T["text"]
+            fg_css = f"rgb({tc[0]},{tc[1]},{tc[2]})"
+            ph_css = f"rgba({tc[0]},{tc[1]},{tc[2]},110)"
+            btn_css = f"rgba({tc[0]},{tc[1]},{tc[2]},165)"
+            hov_css = f"rgba({tc[0]},{tc[1]},{tc[2]},30)"
+            sb_css = f"rgba({tc[0]},{tc[1]},{tc[2]},55)"
+            sb_hov = f"rgba({tc[0]},{tc[1]},{tc[2]},105)"
+            acc = self.zone.app.accent_for(self.zone)
+            sel_bg = f"rgba({acc.red()},{acc.green()},{acc.blue()},110)"
+            dot_css = self.zone.app.accent_for(self.zone).name()
+
+        self.editor.setStyleSheet(
+            f"QPlainTextEdit {{ background:transparent; color:{fg_css}; border:none; "
+            f"padding:4px 6px; selection-background-color:{sel_bg}; placeholder-text-color:{ph_css}; }}"
+            f"QScrollBar:vertical {{ background:transparent; width:6px; margin:2px 0; }}"
+            f"QScrollBar::handle:vertical {{ background:{sb_css}; border-radius:3px; min-height:20px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background:{sb_hov}; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}"
+            f"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:transparent; }}"
+        )
+        b_style = (
+            f"QPushButton {{ background:transparent; color:{btn_css}; border:none; border-radius:4px; "
+            f"padding:1px 6px; font-size:11px; }}"
+            f"QPushButton:hover {{ background:{hov_css}; color:{fg_css}; }}"
+        )
+        for b in (self.btn_check, self.btn_down, self.btn_up, self.btn_clear):
+            b.setStyleSheet(b_style)
+        self.btn_paper.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{dot_css}; border:none; border-radius:4px; "
+            f"padding:1px 6px; font-size:12px; }}"
+            f"QPushButton:hover {{ background:{hov_css}; }}"
+        )
+        self.update()
+
+    def paintEvent(self, e):
+        paper_key = self._tab.get("paper") if self._tab else None
+        paper = POSTIT_PAPER_MAP.get(paper_key)
+        if not paper or paper[1] is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        bg = paper[1]
+        rad = max(3, self.zone.app.theme.get("radius", 8) - 3)
+        r = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(*bg))
+        p.drawRoundedRect(r, rad, rad)
+
+
 class Zone(QWidget):
     def __init__(self, app, data):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
@@ -1455,9 +1782,11 @@ class Zone(QWidget):
         self.grid = Grid(self)
         self.scroll.setWidget(self.grid)
         self.perf = PerfWidget(self)
+        self.postit = PostItWidget(self)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.scroll)
         self.stack.addWidget(self.perf)
+        self.stack.addWidget(self.postit)
         self.lay.addWidget(self.tabbar)
         self.lay.addWidget(self.stack, 1)
         # curseur normal partout sauf sur les bords (sinon le curseur de redimensionnement "colle")
@@ -1490,6 +1819,14 @@ class Zone(QWidget):
         self.set_active(len(self.data["tabs"]) - 1)
         QTimer.singleShot(30, lambda: self.tabbar.start_edit(len(self.data["tabs"]) - 1))
 
+    def add_postit_tab(self):
+        self.data["tabs"].append({"name": "Post-it", "items": [], "type": "postit",
+                                  "text": "", "font_size": 10, "paper": "yellow"})
+        self.set_active(len(self.data["tabs"]) - 1)
+        if self.data.get("collapsed"):
+            self.toggle_collapse()
+        QTimer.singleShot(40, self.postit.focus_editor)
+
     def move_tab(self, i, d):
         tabs = self.data["tabs"]
         j = i + d
@@ -1509,7 +1846,13 @@ class Zone(QWidget):
             self.app.delete_zone(self.fid)
             return
         t = tabs[i]
-        if t["items"]:
+        if t.get("type") == "postit" and (t.get("text") or "").strip():
+            r = QMessageBox.question(None, APP_NAME,
+                                     f"Supprimer l'onglet Post-it « {t['name']} » ?\n"
+                                     "Son contenu sera perdu.")
+            if r != QMessageBox.Yes:
+                return
+        elif t["items"]:
             r = QMessageBox.question(None, APP_NAME,
                                      f"Supprimer l'onglet « {t['name']} » ?\n"
                                      "Ses éléments seront remis sur le bureau.")
@@ -1546,10 +1889,14 @@ class Zone(QWidget):
     def refresh(self):
         self.tabbar.update()
         tab = self.data["tabs"][self.active()]
-        is_perf = tab.get("type") == "perf"
-        self.stack.setCurrentIndex(1 if is_perf else 0)
+        ttype = tab.get("type")
+        is_perf = ttype == "perf"
+        is_postit = ttype == "postit"
+        self.stack.setCurrentIndex(1 if is_perf else (2 if is_postit else 0))
         self.perf.set_active(is_perf and not self.data.get("collapsed", False))
-        if not is_perf:
+        if is_postit:
+            self.postit.load_tab(tab)
+        elif not is_perf:
             self.grid.set_tiles([Tile(self, it) for it in self.items()])
         self.update()
 
@@ -1566,6 +1913,8 @@ class Zone(QWidget):
         self.update()
         self.tabbar.update()
         self.grid.update()
+        if self.data["tabs"][self.active()].get("type") == "postit":
+            self.postit.apply_style()
         self.app.save_soon()
 
     def toggle_collapse(self):
@@ -1910,6 +2259,7 @@ class Zone(QWidget):
         m.addAction("Paramètres…", a.open_settings)
         m.addSeparator()
         m.addAction("Nouvel onglet", self.add_tab)
+        m.addAction("Nouvel onglet Post-it", self.add_postit_tab)
         m.addAction(f"Renommer « {tabs[t]['name']} »", lambda: self.tabbar.start_edit(t))
         if len(tabs) > 1:
             left = m.addAction("Déplacer l'onglet à gauche", lambda: self.move_tab(t, -1))
@@ -1919,10 +2269,14 @@ class Zone(QWidget):
             m.addAction("Détacher en nouvelle zone", lambda: self.detach_tab(t))
             m.addAction("Supprimer l'onglet", lambda: self.delete_tab(t))
         m.addSeparator()
-        sp = a.special_menu(m, self.fid, self.active())
-        sp.setTitle("Ajouter un élément Windows")
-        m.addMenu(sp)
-        m.addAction("Trier par nom", lambda: a.sort_tab(self.fid))
+        act_type = tabs[self.active()].get("type")
+        if act_type == "postit":
+            m.addAction("Effacer le contenu du Post-it", self.postit.clear_text)
+        elif act_type != "perf":
+            sp = a.special_menu(m, self.fid, self.active())
+            sp.setTitle("Ajouter un élément Windows")
+            m.addMenu(sp)
+            m.addAction("Trier par nom", lambda: a.sort_tab(self.fid))
         cm = sticky_submenu(m, "Couleur d'accent")
         for name, col in ACCENTS:
             act = make_sticky(cm.addAction(color_icon(col), name))
@@ -1949,6 +2303,7 @@ class Zone(QWidget):
                 ms.addAction(f"    largeur seulement", lambda oo=o: a.match_size(self, oo, True, False))
                 ms.addAction(f"    hauteur seulement", lambda oo=o: a.match_size(self, oo, False, True))
         m.addAction("Nouvelle zone", lambda: a.new_zone(gp))
+        m.addAction("Nouvelle zone Post-it", lambda: a.new_zone(gp, edit=False, name="Post-it", tab_type="postit"))
         m.addAction("Nouvelle zone Performances", lambda: a.new_zone(gp, edit=False, name="Performances", tab_type="perf"))
         lock = m.addAction("Verrouiller les zones")
         lock.setCheckable(True)
@@ -1996,6 +2351,9 @@ class Zone(QWidget):
         else:
             self.hover_tab = None
             self.switch_timer.stop()
+            if self.data["tabs"][self.active()].get("type") in ("perf", "postit"):
+                e.ignore()
+                return
             self.grid.indicator = self.grid.index_at(self.grid.mapFrom(self, pos))
         self.grid.update()
         e.setDropAction(self._action(e.mimeData()))
@@ -2023,6 +2381,9 @@ class Zone(QWidget):
             tab = self.active()
             idx = self.grid.index_at(self.grid.mapFrom(self, pos))
         self._clear_drag_state()
+        if self.data["tabs"][tab].get("type") in ("perf", "postit"):
+            e.ignore()
+            return
         md = e.mimeData()
         if md.hasFormat(MIME):
             info = json.loads(bytes(md.data(MIME)).decode("utf-8"))
@@ -2967,24 +3328,39 @@ class TatamiApp:
         tab = {"name": name, "items": []}
         if tab_type:
             tab["type"] = tab_type
-        w, h = (320, 190) if tab_type == "perf" else (520, 260)
+        if tab_type == "postit":
+            tab["text"] = ""
+            tab["font_size"] = 10
+            tab["paper"] = "yellow"
+        w, h = ((320, 190) if tab_type == "perf"
+                else (300, 260) if tab_type == "postit"
+                else (520, 260))
+        color = "#EAB308" if tab_type == "postit" else ACCENTS[(n + 1) % len(ACCENTS)][1]
         d = {"id": uuid.uuid4().hex, "x": x, "y": y, "w": w, "h": h,
-             "color": ACCENTS[(n + 1) % len(ACCENTS)][1], "collapsed": False,
+             "color": color, "collapsed": False,
              "tabs": [tab], "active": 0}
         f = self.create_zone(d)
         self.save_soon()
         if edit:
             QTimer.singleShot(60, lambda: f.tabbar.start_edit(0))
+        elif tab_type == "postit":
+            QTimer.singleShot(80, f.postit.focus_editor)
 
     def delete_zone(self, fid):
         f = self.zones.get(fid)
         if not f:
             return
         all_items = [it for t in f.data["tabs"] for it in t["items"]]
-        if all_items:
+        has_notes = any(t.get("type") == "postit" and (t.get("text") or "").strip() for t in f.data["tabs"])
+        if all_items or has_notes:
+            details = []
+            if all_items:
+                details.append("Les éléments qu'elle contient seront remis sur le bureau.")
+            if has_notes:
+                details.append("Le contenu de ses Post-it sera perdu.")
             r = QMessageBox.question(None, APP_NAME,
                                      f"Supprimer la zone « {f.data['tabs'][0]['name']} » et ses onglets ?\n"
-                                     "Les éléments qu'elle contient seront remis sur le bureau.")
+                                     + "\n".join(details))
             if r != QMessageBox.Yes:
                 return
         for it in all_items:
@@ -3421,6 +3797,8 @@ class TatamiApp:
         for f in self.zones.values():
             tabs = f.data["tabs"]
             for t in tabs:
+                if t.get("type") in ("perf", "postit"):
+                    continue
                 label = t["name"] if len(tabs) == 1 else f"{tabs[0]['name']} › {t['name']}"
                 out.append((label, f.fid, t["name"]))
         return out
@@ -3533,6 +3911,7 @@ class TatamiApp:
         bold.setFont(f)
         m.addSeparator()
         m.addAction("Nouvelle zone", lambda: self.new_zone())
+        m.addAction("Nouvelle zone Post-it", lambda: self.new_zone(edit=False, name="Post-it", tab_type="postit"))
         m.addAction("Nouvelle zone Performances", lambda: self.new_zone(edit=False, name="Performances", tab_type="perf"))
         m.addAction("Afficher / masquer les zones", self.toggle_all)
         tm = sticky_submenu(m, "Thème")
